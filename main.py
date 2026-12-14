@@ -19,6 +19,12 @@ After a release the change is shown in a field. Type a different amount and
 press Return to refine it: the drag's step is undone and the new total applied.
 That is only done while the selection is still exactly as the drag left it.
 
+Placement. The panel follows Pixelmator Pro: it exists on one Space only, the one of the
+Pixelmator window (it is never on all Spaces, so swiping past it shows nothing) and it moves to the
+display that window is on. Where it sits is remembered relative to that window,
+so it comes back to the same spot each time. It is not attached: moving or
+resizing the Pixelmator window leaves it where it is.
+
 Nothing is activated: the panel is nonactivating so Pixelmator keeps focus.
 """
 
@@ -41,6 +47,7 @@ from AppKit import (
     NSMakeRect,
     NSPanel,
     NSPopUpButton,
+    NSScreen,
     NSSlider,
     NSStatusWindowLevel,
     NSTextAlignmentCenter,
@@ -48,6 +55,7 @@ from AppKit import (
     NSTextField,
     NSWindowCollectionBehaviorCanJoinAllSpaces,
     NSWindowCollectionBehaviorFullScreenAuxiliary,
+    NSWindowCollectionBehaviorMoveToActiveSpace,
     NSWindowCollectionBehaviorStationary,
     NSWindowStyleMaskClosable,
     NSWindowStyleMaskNonactivatingPanel,
@@ -55,12 +63,12 @@ from AppKit import (
     NSWindowStyleMaskUtilityWindow,
     NSWorkspace,
 )
-from Foundation import NSObject, NSUserDefaults
+from Foundation import NSBundle, NSObject, NSTimer, NSUserDefaults
 from PyObjCTools import AppHelper
 
 import pixpro_updates
 
-VERSION = "1.6.2"
+VERSION = "1.6.5"
 BUNDLE_IDS = ("com.apple.pixelmator", "com.pixelmatorteam.pixelmator.x")
 LIMIT = 200          # slider range in pixels, each way
 MAX_REFINE = 1000      # largest grow accepted from the Change field
@@ -70,6 +78,7 @@ PANEL_W = 320
 UNITS = (("pixels", "px", None), ("centimeters", "cm", 2.54), ("inches", "in", 1.0))
 UNIT_KEY = "unit"
 PLACE_KEY = "place"
+OFFSET_KEY = "offset"        # panel position relative to the Pixelmator window
 COLOR_KEY = "shapeColor"          # "r,g,b" in 0..1, sRGB
 PLACES = ("Above current layer", "Below current layer")
 
@@ -108,6 +117,36 @@ _TOP_JS = (
     'var p=top(17);if(!p)p=top(16);'
     'var a=p?$.NSRunningApplication.runningApplicationWithProcessIdentifier(p):null;'
     'a?(p+"\\t"+ObjC.unwrap(a.bundleIdentifier)+"\\t"+ObjC.unwrap(a.bundleURL.path)):""')
+
+
+_CG = {}
+objc.loadBundleFunctions(NSBundle.bundleWithIdentifier_("com.apple.CoreGraphics"),
+                         _CG, [("CGWindowListCopyWindowInfo", b"@II")])
+
+
+def pixelmator_window():
+    """(x, y, w, h) of the frontmost on-screen Pixelmator Pro document window,
+    in Cocoa screen coordinates (origin bottom left), or None.
+
+    Only windows on the current Spaces are listed, so None also means
+    Pixelmator is on another Space, hidden or minimized. Needs no Screen
+    Recording permission (owner, layer and size only)."""
+    try:
+        windows = _CG["CGWindowListCopyWindowInfo"](17, 0) or []
+        primary_h = NSScreen.screens()[0].frame().size.height
+    except Exception:
+        return None
+    for w in windows:
+        b = w.get("kCGWindowBounds")
+        if (w.get("kCGWindowOwnerName") == "Pixelmator Pro"
+                and w.get("kCGWindowLayer") == 0 and b and b["Height"] > 100):
+            return (b["X"], primary_h - b["Y"] - b["Height"], b["Width"], b["Height"])
+    return None
+
+
+def pixelmator_running():
+    return any(str(a.bundleIdentifier()) in BUNDLE_IDS
+               for a in NSWorkspace.sharedWorkspace().runningApplications())
 
 
 def top_pixelmator():
@@ -204,10 +243,10 @@ class ShapeColorWell(NSColorWell):
         panel.setLevel_(NSStatusWindowLevel + 1)
         panel.setHidesOnDeactivate_(False)
         panel.setBecomesKeyOnlyIfNeeded_(True)
+        # Same rule as the main panel: one Space only, the one it was opened on.
         panel.setCollectionBehavior_(
-            NSWindowCollectionBehaviorCanJoinAllSpaces
+            NSWindowCollectionBehaviorMoveToActiveSpace
             | NSWindowCollectionBehaviorFullScreenAuxiliary
-            | NSWindowCollectionBehaviorStationary
         )
         panel.orderFrontRegardless()
 
@@ -258,10 +297,11 @@ class Controller(NSObject):
         # always "deactivated", so level + collection behavior are needed.
         panel.setLevel_(NSStatusWindowLevel)
         panel.setHidesOnDeactivate_(False)
+        # Not on every Space: the panel lives on one Space only, and ordering
+        # it front moves it to the Space that is active (see tick_).
         panel.setCollectionBehavior_(
-            NSWindowCollectionBehaviorCanJoinAllSpaces
+            NSWindowCollectionBehaviorMoveToActiveSpace
             | NSWindowCollectionBehaviorFullScreenAuxiliary
-            | NSWindowCollectionBehaviorStationary
         )
         panel.setBecomesKeyOnlyIfNeeded_(True)
         panel.setReleasedWhenClosed_(False)
@@ -445,6 +485,66 @@ class Controller(NSObject):
         with self.cv:
             self.edit = px
             self.cv.notify()
+
+    # ── Placement ───────────────────────────────────────────────────────
+    @objc.python_method
+    def _screen_of(self, x, y):
+        for sc in NSScreen.screens():
+            f = sc.frame()
+            if f.origin.x <= x < f.origin.x + f.size.width and f.origin.y <= y < f.origin.y + f.size.height:
+                return sc
+        return NSScreen.mainScreen()
+
+    @objc.python_method
+    def _place(self, pm):
+        """Put the panel at its remembered spot relative to the window pm."""
+        saved = NSUserDefaults.standardUserDefaults().stringForKey_(OFFSET_KEY)
+        try:
+            dx, dtop = [float(v) for v in saved.split(",")]
+        except Exception:
+            dx, dtop = pm[2] - PANEL_W - 24, 60.0       # near the window's top right
+        fr = self.panel.frame()
+        x = pm[0] + dx
+        top = pm[1] + pm[3] - dtop
+        vis = self._screen_of(pm[0] + pm[2] / 2, pm[1] + pm[3] / 2).visibleFrame()
+        x = max(vis.origin.x, min(x, vis.origin.x + vis.size.width - fr.size.width))
+        top = max(vis.origin.y + fr.size.height, min(top, vis.origin.y + vis.size.height))
+        self.placing = True
+        self.panel.setFrameOrigin_((x, top - fr.size.height))
+        self.placing = False
+
+    def tick_(self, _timer):
+        """Once a second: show the panel while a Pixelmator window is on screen,
+        on that window's display; hide it while Pixelmator is elsewhere."""
+        pm = pixelmator_window()
+        if pm is None:
+            # Pixelmator is not on this Space. The panel is either on another
+            # Space (and so not seen here) or on this one, where it must go.
+            if self.panel.isVisible() and self.panel.isOnActiveSpace() and pixelmator_running():
+                self.panel.orderOut_(None)
+                colors = NSColorPanel.sharedColorPanel()
+                if colors.isVisible() and colors.isOnActiveSpace():
+                    colors.orderOut_(None)
+            return
+        self.pm_frame = pm
+        if not self.panel.isVisible() or not self.panel.isOnActiveSpace():
+            self._place(pm)
+            self.panel.orderFrontRegardless()      # moves it to this Space
+            return
+        here = self._screen_of(pm[0] + pm[2] / 2, pm[1] + pm[3] / 2)
+        if self.panel.screen() is not None and self.panel.screen() != here:
+            self._place(pm)
+
+    def windowDidMove_(self, _note):
+        """Remember where the user put the panel, relative to the Pixelmator window."""
+        pm = getattr(self, "pm_frame", None)
+        if self.placing or pm is None or not self.panel.isVisible():
+            return
+        fr = self.panel.frame()
+        dx = fr.origin.x - pm[0]
+        dtop = (pm[1] + pm[3]) - (fr.origin.y + fr.size.height)
+        NSUserDefaults.standardUserDefaults().setObject_forKey_(
+            "%.0f,%.0f" % (dx, dtop), OFFSET_KEY)
 
     # ── Live resize ─────────────────────────────────────────────────────
     #
@@ -643,9 +743,14 @@ class Controller(NSObject):
         self.edit = None
         self.drop_committed = False
         self.shown_change = None
+        self.placing = False
+        self.pm_frame = None
         self.ppi = 72.0
         self._build_panel()
         threading.Thread(target=self._worker, daemon=True).start()
+        self.tick_(None)
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            1.0, self, "tick:", None, True)
 
     def applicationShouldHandleReopen_hasVisibleWindows_(self, _app, _flag):
         self.panel.orderFrontRegardless()

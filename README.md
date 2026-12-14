@@ -1,4 +1,4 @@
-# PixProRefsel 1.6.2
+# PixProRefsel 1.6.5
 
 Shrinks or grows the active selection in Pixelmator Pro with a slider, and
 shows the change live as you drag.
@@ -40,6 +40,13 @@ of erasing the selection.
 Each drag is one step in Pixelmator's undo history, so Undo reverses it.
 **Hide Help** and **Help** show and hide the help text; **Dismiss**, or closing
 the window, quits the app.
+
+The panel stays with Pixelmator Pro: it is shown only while a Pixelmator window
+is on screen. It lives on that one Space only, so swiping through other
+Spaces never shows it (the Colors panel behaves the same), and it moves to the display that
+window is on. Move it where you like once; it returns to the same place
+relative to the Pixelmator window each time. It is not attached, so moving the
+Pixelmator window leaves it where it is.
 
 ## Emulating a shape stroke
 
